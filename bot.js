@@ -80,6 +80,83 @@ function saveWatches() {
 loadWatches();
 
 // =============================
+// Hàm helper parse & format money
+// =============================
+function parseMoney(moneyStr) {
+  if (!moneyStr) return 0;
+  const clean = moneyStr.replace(/[^0-9.-]/g, '');
+  const val = parseFloat(clean);
+  if (isNaN(val)) return 0;
+  const upper = moneyStr.toUpperCase();
+  if (upper.endsWith('K')) return val * 1000;
+  if (upper.endsWith('M')) return val * 1000000;
+  if (upper.endsWith('B')) return val * 1000000000;
+  if (upper.endsWith('T')) return val * 1000000000000;
+  if (upper.endsWith('Q')) return val * 1000000000000000;
+  return val;
+}
+
+function formatMoney(value) {
+  const isNegative = value < 0;
+  const absVal = Math.abs(value);
+  let formatted = '';
+  if (absVal >= 1e15) {
+    formatted = (absVal / 1e15).toFixed(2) + 'Q';
+  } else if (absVal >= 1e12) {
+    formatted = (absVal / 1e12).toFixed(2) + 'T';
+  } else if (absVal >= 1e9) {
+    formatted = (absVal / 1e9).toFixed(2) + 'B';
+  } else if (absVal >= 1e6) {
+    formatted = (absVal / 1e6).toFixed(2) + 'M';
+  } else if (absVal >= 1e3) {
+    formatted = (absVal / 1e3).toFixed(2) + 'K';
+  } else {
+    formatted = absVal.toFixed(2);
+  }
+  formatted = formatted.replace(/\.00(?=[KMBTQ]|$)/, '');
+  return isNegative ? '-' + formatted : formatted;
+}
+
+function calculateMoneyPerHour(watch, currentMoneyStr) {
+  const now = Date.now();
+  const currentMoney = parseMoney(currentMoneyStr);
+  
+  if (!watch.history) {
+    watch.history = [];
+  }
+  
+  // Thêm dữ liệu hiện tại vào lịch sử
+  watch.history.push({ timestamp: now, money: currentMoneyStr });
+  
+  // Lọc bỏ những bản ghi cũ hơn 2 giờ (7.200.000 ms)
+  const twoHoursAgo = now - 2 * 60 * 60 * 1000;
+  watch.history = watch.history.filter(h => h.timestamp >= twoHoursAgo);
+  
+  if (watch.history.length < 2) {
+    return 'Đang tính...';
+  }
+  
+  // Bản ghi cũ nhất trong danh sách (đã được lọc chỉ giữ lại tối đa 2 giờ)
+  const oldestRecord = watch.history[0];
+  const oldestMoney = parseMoney(oldestRecord.money);
+  const timeDiffMs = now - oldestRecord.timestamp;
+  
+  // Đổi ra giờ
+  const hours = timeDiffMs / (1000 * 60 * 60);
+  
+  // Tránh khoảng thời gian quá ngắn (ví dụ dưới 1 phút)
+  if (hours < 0.016) {
+    return 'Đang tính...';
+  }
+  
+  const moneyDiff = currentMoney - oldestMoney;
+  const rate = moneyDiff / hours;
+  
+  const sign = rate >= 0 ? '+' : '';
+  return `${sign}${formatMoney(rate)}/h`;
+}
+
+// =============================
 // Lấy stats từ DonutStats
 // =============================
 async function getDonutStats(username) {
@@ -94,7 +171,19 @@ async function getDonutStats(username) {
 
   const $ = cheerio.load(res.data);
 
-  const title = $('h1').text().replace(/\s+/g, ' ').trim();
+  // Lấy tên người chơi thực tế từ h1 (loại bỏ rank/tag UNKNOWN nếu có)
+  const h1Spans = $('h1 span');
+  let playerName = username;
+  if (h1Spans.length >= 2) {
+    playerName = $(h1Spans[1]).text().trim();
+  } else if (h1Spans.length === 1) {
+    playerName = $(h1Spans[0]).text().trim();
+  } else {
+    const rawH1 = $('h1').text().replace(/\s+/g, ' ').trim();
+    if (rawH1) {
+      playerName = rawH1.replace(/^\[.*?\]/, '').trim();
+    }
+  }
 
   const status = $('span')
     .map((i, el) => $(el).text().trim())
@@ -102,59 +191,58 @@ async function getDonutStats(username) {
     .find(t => t.startsWith('ONLINE') || t.startsWith('OFFLINE')) || 'Unknown';
 
   const stats = {};
+  let moneyIcon = 'https://cdn.jsdelivr.net/gh/InventivetalentDev/minecraft-assets@1.19.4/assets/minecraft/textures/item/gold_ingot.png';
+  let shardsIcon = 'https://cdn.jsdelivr.net/gh/InventivetalentDev/minecraft-assets@1.19.4/assets/minecraft/textures/item/amethyst_shard.png';
 
   $('.grid > div').each((i, card) => {
     const spans = $(card).find('span');
-
     const name = $(spans[0]).text().trim();
     const value = $(spans[1]).text().trim();
+    const img = $(card).find('img').attr('src');
 
     if (name && value) {
       stats[name] = value;
+      if (name === 'Money' && img) moneyIcon = img;
+      if (name === 'Shards' && img) shardsIcon = img;
     }
   });
 
-  if (Object.keys(stats).length === 0) {
+  if (!stats['Money'] && !stats['Shards']) {
     throw new Error('Không tìm thấy stats. Có thể sai tên player hoặc web đổi giao diện.');
   }
 
   return {
-    title: title || username,
+    playerName,
     status,
-    stats,
+    money: stats['Money'] || '0',
+    shards: stats['Shards'] || '0',
+    moneyIcon,
+    shardsIcon,
     url
   };
 }
 
 function createStatsEmbed(data) {
+  const isOnline = data.status.toUpperCase().includes('ONLINE');
+  const color = isOnline ? 0x22c55e : 0xef4444; // Xanh lá nếu online, đỏ nếu offline
+  const avatarUrl = `https://mc-heads.net/avatar/${encodeURIComponent(data.playerName)}/64`;
+
   const embed = new EmbedBuilder()
-    .setTitle(data.title)
+    .setTitle(`DonutSMP Stats - ${data.playerName}`)
     .setURL(data.url)
-    .setDescription(`Status: **${data.status}**`)
-    .setColor(0x3b82f6)
+    .setThumbnail(avatarUrl)
+    .setColor(color)
+    .setDescription(`🟢 **Trạng thái:** **${data.status}**`)
+    .addFields(
+      { name: '🪙 Money (Tiền)', value: `**${data.money}**`, inline: true },
+      { name: '🔮 Shards (Mảnh)', value: `**${data.shards}**`, inline: true },
+      { name: '📈 Kiếm được /h', value: `**${data.moneyPerHour}**`, inline: true }
+    )
+    .setFooter({ 
+      text: 'DonutStats Tracker • Icons: Gold Ingot & Amethyst Shard', 
+      iconURL: data.moneyIcon 
+    })
     .setTimestamp();
-
-  const keys = [
-    'Money',
-    'Shards',
-    'Playtime',
-    'Kills',
-    'Deaths',
-    'Blocks broken',
-    'Blocks placed',
-    'Earned /sell',
-    'Spent /shop'
-  ];
-
-  for (const key of keys) {
-    if (data.stats[key]) {
-      embed.addFields({
-        name: key,
-        value: data.stats[key],
-        inline: true
-      });
-    }
-  }
 
   return embed;
 }
@@ -166,10 +254,18 @@ async function sendStatsToUser(discordUserId) {
   try {
     const user = await client.users.fetch(discordUserId);
     const data = await getDonutStats(watch.username);
+    
+    // Tính toán số tiền kiếm được trên giờ và cập nhật lịch sử
+    const moneyPerHour = calculateMoneyPerHour(watch, data.money);
+    data.moneyPerHour = moneyPerHour;
+    
+    // Lưu lại watches.json ngay sau khi lịch sử thay đổi
+    saveWatches();
+
     const embed = createStatsEmbed(data);
 
     await user.send({
-      content: `📊 Cập nhật DonutStats cho **${watch.username}**`,
+      content: `📊 Cập nhật stats rút gọn cho **${data.playerName}**`,
       embeds: [embed]
     });
 
